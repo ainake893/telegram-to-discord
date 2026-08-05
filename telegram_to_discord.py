@@ -30,9 +30,6 @@ webhooks = {
 
 channels = list(webhooks.keys())
 
-# --- 翻訳 ---
-translator = GoogleTranslator(source="en", target="ja")
-
 # --- JST ---
 JST = timezone(timedelta(hours=9))
 
@@ -93,14 +90,13 @@ def update_last_id(channel, last_id):
 # --- DB処理ここまで ---
 
 def translate(text):
-    """翻訳を実行。失敗時にTypeErrorを防ぐため原文を返すように修正。"""
+    """翻訳を実行。自動言語検出を設定し、例外発生時は原文を返す。"""
     try:
-        translated = translator.translate(text)
-        # 翻訳がNone（失敗）の場合は原文を返す
-        return translated if translated is not None else f"[翻訳失敗] {text}"
-    except Exception:
-        # ネットワークエラーなどの場合も原文を返す
-        return f"[翻訳エラー: {text[:50]}...]"
+        translated = GoogleTranslator(source="auto", target="ja").translate(text)
+        return translated if translated is not None else text
+    except Exception as e:
+        print(f"翻訳スキップ (全文): {e}")
+        return text
 
 def auto_summary(text, dt, sender):
     keywords = (
@@ -116,16 +112,19 @@ def auto_summary(text, dt, sender):
 
     if filtered:
         summary_text = " | ".join(filtered)
-        translated_summary = GoogleTranslator(source="en", target="ja").translate(summary_text)
-        
-        # ⚠️ 翻訳失敗時にNoneTypeエラーを防ぐ安全策
-        if translated_summary is None:
-            return f"[{dt}] @{sender} [要約] [翻訳失敗のため原文: {summary_text[:100]}...]"
-            
+        try:
+            # source="auto" に変更し、try-except で安全に処理
+            translated_summary = GoogleTranslator(source="auto", target="ja").translate(summary_text)
+            if not translated_summary:
+                translated_summary = summary_text
+        except Exception as e:
+            print(f"要約翻訳スキップ: {e}")
+            translated_summary = summary_text
+
         return f"[{dt}] @{sender} [要約] " + translated_summary
     return ""
 
-# --- ★★★ メッセージ取得に制限を追加済み ★★★ ---
+# --- メッセージ取得処理 ---
 async def process_channel(channel):
     last_id = get_last_id(channel)
     new_last_id = last_id
