@@ -1,11 +1,11 @@
 import os
-import requests 
-import json     
+import time
+import requests
+import json
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 import re
 from datetime import timezone, timedelta
-from deep_translator import GoogleTranslator
 from dotenv import load_dotenv
 
 # --- .env 読み込み ---
@@ -30,6 +30,11 @@ webhooks = {
 
 channels = list(webhooks.keys())
 
+# --- Gemini API ---
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+
 # --- JST ---
 JST = timezone(timedelta(hours=9))
 
@@ -43,14 +48,12 @@ HEADERS = {
 }
 FILENAME = "last_ids.json"
 
-# グローバル変数でlast_idsをメモリに保持
 _last_ids_cache = {}
 
 def load_last_ids_from_gist():
-    """GistからIDデータを読み込む"""
     global _last_ids_cache
     try:
-        res = requests.get(GIST_URL, headers=HEADERS)
+        res = requests.get(GIST_URL, headers=HEADERS, timeout=15)
         res.raise_for_status()
         gist_data = res.json()
         if FILENAME in gist_data["files"]:
@@ -62,10 +65,9 @@ def load_last_ids_from_gist():
             _last_ids_cache = {}
     except Exception as e:
         print(f"❌ Gistからの読み込みに失敗: {e}")
-        _last_ids_cache = {} 
+        _last_ids_cache = {}
 
 def update_gist():
-    """メモリ上のIDデータをGistに書き込む"""
     try:
         data = {
             "files": {
@@ -74,29 +76,57 @@ def update_gist():
                 }
             }
         }
-        res = requests.patch(GIST_URL, headers=HEADERS, json=data)
+        res = requests.patch(GIST_URL, headers=HEADERS, json=data, timeout=15)
         res.raise_for_status()
         print(f"Gistへのlast_idsの書き込みに成功: {_last_ids_cache}")
     except Exception as e:
         print(f"❌ Gistへの書き込みに失敗: {e}")
 
 def get_last_id(channel):
-    """キャッシュから特定のチャンネルのlast_idを取得"""
     return _last_ids_cache.get(channel, 0)
 
 def update_last_id(channel, last_id):
-    """キャッシュ上の特定のチャンネルのlast_idを更新"""
     _last_ids_cache[channel] = last_id
 # --- DB処理ここまで ---
 
-def translate(text):
-    """翻訳を実行。自動言語検出を設定し、例外発生時は原文を返す。"""
-    try:
-        translated = GoogleTranslator(source="auto", target="ja").translate(text)
-        return translated if translated is not None else text
-    except Exception as e:
-        print(f"翻訳スキップ (全文): {e}")
+def gemini_translate_ja(text, context_label="全文"):
+    if not text or not text.strip():
         return text
+    if not GEMINI_API_KEY:
+        print(f"翻訳スキップ ({context_label}): GEMINI_API_KEY 未設定")
+        return text
+
+    prompt = (
+        "次のテキストを自然な日本語に翻訳してください。"
+        "すでに日本語なら意味を保ったまま整え、URLやティッカー記号・数値は変えないでください。"
+        "訳文のみを出力してください。\n\n"
+        f"{text}"
+    )
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}]
+    }
+    try:
+        time.sleep(1.0)  # 無料枠のRPM制限対策
+        res = requests.post(
+            GEMINI_URL,
+            params={"key": GEMINI_API_KEY},
+            json=payload,
+            timeout=30
+        )
+        res.raise_for_status()
+        data = res.json()
+        candidates = data.get("candidates", [])
+        if not candidates:
+            return text
+        parts = candidates[0].get("content", {}).get("parts", [])
+        translated = "".join(p.get("text", "") for p in parts).strip()
+        return translated if translated else text
+    except Exception as e:
+        print(f"翻訳スキップ ({context_label}): {e}")
+        return text
+
+def translate(text):
+    return gemini_translate_ja(text, "全文")
 
 def auto_summary(text, dt, sender):
     keywords = (
@@ -112,25 +142,15 @@ def auto_summary(text, dt, sender):
 
     if filtered:
         summary_text = " | ".join(filtered)
-        try:
-            # source="auto" に変更し、try-except で安全に処理
-            translated_summary = GoogleTranslator(source="auto", target="ja").translate(summary_text)
-            if not translated_summary:
-                translated_summary = summary_text
-        except Exception as e:
-            print(f"要約翻訳スキップ: {e}")
-            translated_summary = summary_text
-
+        translated_summary = gemini_translate_ja(summary_text, "要約")
         return f"[{dt}] @{sender} [要約] " + translated_summary
     return ""
 
-# --- メッセージ取得処理 ---
 async def process_channel(channel):
     last_id = get_last_id(channel)
     new_last_id = last_id
 
     messages = []
-    # Gistから取得した最新IDから開始し、最大1000件取得
     async for message in client.iter_messages(channel, offset_id=last_id, reverse=True, limit=1000):
         if message.text:
             jst_time = message.date.astimezone(JST)
@@ -140,13 +160,12 @@ async def process_channel(channel):
             sender = sender_obj.username if sender_obj and sender_obj.username else "Unknown"
 
             messages.append((message.id, message.text, formatted_time, sender))
-            new_last_id = message.id 
+            new_last_id = message.id
 
     if not messages:
         print(f"[{channel}] 新規メッセージなし")
         return
 
-    # --- KudasaiJP だけ summary 生成 ---
     if channel == "KudasaiJP":
         summaries = [auto_summary(m[1], m[2], m[3]) for m in messages]
         summaries = [s for s in summaries if s]
@@ -155,16 +174,15 @@ async def process_channel(channel):
                 content = "\n".join(summaries)
                 if len(content) > 2000:
                     content = content[:1990] + "..."
-                requests.post(webhooks[channel]["summary"], json={"content": content})
+                requests.post(webhooks[channel]["summary"], json={"content": content}, timeout=15)
                 print(f"[{channel}] summary 送信 OK up to {new_last_id}")
             except Exception as e:
                 print(f"❌ {channel} summary 送信失敗: {e}")
 
-    # --- 全メッセージを full にまとめて送信 ---
     full_texts = []
     for _, text, formatted_time, sender in messages:
         translated = translate(text)
-        full_texts.append(f"[{formatted_time}] @{sender}:\n{translated}") 
+        full_texts.append(f"[{formatted_time}] @{sender}:\n{translated}")
 
     try:
         chunk_size = 1900
@@ -173,31 +191,28 @@ async def process_channel(channel):
         for line in full_texts:
             line_len = len(line.encode('utf-8')) + 1
             if current_length + line_len > chunk_size and chunk:
-                requests.post(webhooks[channel]["full"], json={"content": "\n".join(chunk)})
+                requests.post(webhooks[channel]["full"], json={"content": "\n".join(chunk)}, timeout=15)
                 chunk = [line]
                 current_length = line_len
             else:
                 chunk.append(line)
                 current_length += line_len
-        
+
         if chunk:
-            requests.post(webhooks[channel]["full"], json={"content": "\n".join(chunk)})
-        
+            requests.post(webhooks[channel]["full"], json={"content": "\n".join(chunk)}, timeout=15)
+
         print(f"[{channel}] full 送信 OK up to {new_last_id}")
     except Exception as e:
         print(f"❌ {channel} full 送信失敗: {e}")
 
-    # --- 最後に last_id 更新 (メモリ上) ---
     update_last_id(channel, new_last_id)
     print(f"[{channel}] last_id 更新 {new_last_id}")
 
-
-# --- Gist対応の main 関数 ---
 async def main():
-    load_last_ids_from_gist() # 最初にGistからデータを読み込む
+    load_last_ids_from_gist()
     for channel in channels:
         await process_channel(channel)
-    update_gist() # 最後にまとめてGistに書き込む
+    update_gist()
 
 with client:
     client.loop.run_until_complete(main())
