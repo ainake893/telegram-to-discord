@@ -38,4 +38,5 @@ jobs:
           # Gist 接続に必要な環境変数を追加
           GIST_ID: ${{ secrets.GIST_ID }}
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python telegram_to_discord.py
